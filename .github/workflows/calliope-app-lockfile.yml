@@ -1,5 +1,6 @@
-# Every push to calliope-main pins the new commit in the lockfile of each app
-# that uses this fork and commits that to the app's calliope-main. The app
+# Every push to calliope-main pins the new commit in package.json and
+# pnpm-lock.yaml of each app that uses this fork and commits that to the app's
+# calliope-main. The app
 # builds it onto build-dev; its next tag takes it live. This fork has no tags
 # of its own.
 #
@@ -56,22 +57,23 @@ jobs:
           token: ${{ steps.token.outputs.token }}
           sparse-checkout: |
             package.json
-            package-lock.json
+            pnpm-lock.yaml
             .npmrc
           sparse-checkout-cone-mode: false
 
-      # The node the apps build with, so npm writes the lockfile as theirs does.
+      # The pnpm the app names in package.json (packageManager), and the node the
+      # apps build with.
+      - uses: pnpm/action-setup@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      # Re-resolves this fork to the newest commit of the branch the app's
-      # package.json names (calliope-main) and keeps every GitHub git
-      # dependency in the lockfile on https (npm writes them as git+ssh).
-      # `npm install <spec>` moves only this package; it also rewrites the
-      # app's package.json, which is put back as it was, with the lockfile's
-      # root entry. Tries three times in case the app's calliope-main moves
-      # meanwhile.
+      # The app's package.json pins a commit of calliope-main, not the branch:
+      # its builds install without a frozen lockfile, where pnpm would move a
+      # branch on its own. So this writes the newest commit into package.json
+      # and lets pnpm update the lockfile, which moves only this package. Tries
+      # three times in case the app's calliope-main moves meanwhile.
       - name: Pin and push
         env:
           APP: ${{ matrix.app }}
@@ -79,48 +81,21 @@ jobs:
         run: |
           git config user.name 'calliope-bot'
           git config user.email 'calliope-bot@users.noreply.github.com'
+          pinned=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/calliope-main | cut -f1)
+          [ -n "$pinned" ]
           cat > "$RUNNER_TEMP/pin.cjs" <<'EOF'
           const fs = require('fs');
-          const { execSync } = require('child_process');
-          const name = process.env.PACKAGE;
-          const key = 'node_modules/' + name;
-          const pkgText = fs.readFileSync('package.json', 'utf8');
-          const pkg = JSON.parse(pkgText);
-          const dev = !!(pkg.devDependencies && pkg.devDependencies[name]);
-          const spec = dev ? pkg.devDependencies[name] : pkg.dependencies && pkg.dependencies[name];
-          if (!spec) throw new Error(name + ' is not in package.json');
-          const text = fs.readFileSync('package-lock.json', 'utf8');
-          const indent = (text.match(/\n([ \t]+)"/) || [, '  '])[1];
-          const write = (lock) =>
-            fs.writeFileSync('package-lock.json', JSON.stringify(lock, null, indent) + '\n');
-          let lock = JSON.parse(text);
-          const root = lock.packages[''];
-          const before = lock.packages[key] && lock.packages[key].resolved;
-          if (!before) throw new Error(name + ' is not in package-lock.json');
-          execSync(
-            'npm install --package-lock-only --ignore-scripts --no-audit --no-fund ' +
-              (dev ? '--save-dev ' : '') +
-              JSON.stringify(name + '@' + spec),
-            { stdio: 'inherit' },
-          );
-          fs.writeFileSync('package.json', pkgText);
-          lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
-          lock.packages[''] = root;
-          for (const entry of Object.values(lock.packages)) {
-            if (entry.resolved && entry.resolved.startsWith('git+ssh://git@github.com/')) {
-              entry.resolved = 'git+https://github.com/' + entry.resolved.slice(25);
-            }
-          }
-          write(lock);
-          const after = lock.packages[key].resolved;
-          console.log(name + ': ' + before + ' -> ' + after);
-          fs.writeFileSync(process.env.RUNNER_TEMP + '/pinned', after.split('#')[1]);
+          const [name, commit] = process.argv.slice(2);
+          const text = fs.readFileSync('package.json', 'utf8');
+          const pin = new RegExp('("' + name + '": *"[^"#]+#)[0-9a-f]{40}"');
+          if (!pin.test(text)) throw new Error(name + ' is not pinned to a commit in package.json');
+          fs.writeFileSync('package.json', text.replace(pin, (_, start) => start + commit + '"'));
           EOF
           for attempt in 1 2 3; do
             git fetch --quiet origin calliope-main
             git reset --quiet --hard origin/calliope-main
-            node "$RUNNER_TEMP/pin.cjs"
-            pinned=$(cat "$RUNNER_TEMP/pinned")
+            node "$RUNNER_TEMP/pin.cjs" "$PACKAGE" "$pinned"
+            pnpm install --lockfile-only --no-frozen-lockfile --ignore-scripts
             if git diff --quiet; then
               echo "calliope-edu/$APP already pins ${pinned:0:7}."
               exit 0
